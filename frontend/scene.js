@@ -29,7 +29,7 @@ const GROUP_COLORS = {
   GPS:      [1.00, 0.72, 0.30],
 };
 
-let renderer, scene, camera, controls, clouds, earth;
+let renderer, scene, camera, controls, clouds, earth, earthMat, sunMesh, sunGlow, sunLight;
 let instMesh = null;          // one InstancedMesh holding every satellite
 let posArray = null;          // current x,y,z of each satellite (for highlight + "near me")
 let satellites = [];
@@ -59,7 +59,7 @@ export function initScene(canvas) {
   controls.minDistance = 1.25;
   controls.maxDistance = 60;
 
-  const sunLight = new THREE.DirectionalLight(0xffffff, 2.2);
+  sunLight = new THREE.DirectionalLight(0xffffff, 2.2);
   sunLight.position.copy(SUN_DIR).multiplyScalar(50);
   scene.add(sunLight);
   scene.add(new THREE.AmbientLight(0x334a66, 0.25));
@@ -99,7 +99,7 @@ function addEarth() {
   nightMap.colorSpace = THREE.SRGBColorSpace;
 
   // custom material: lit day texture on the sunlit side, city lights on the dark side
-  const mat = new THREE.ShaderMaterial({
+  earthMat = new THREE.ShaderMaterial({
     uniforms: {
       dayMap:   { value: dayMap },
       nightMap: { value: nightMap },
@@ -128,7 +128,7 @@ function addEarth() {
       }`,
   });
 
-  earth = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 96), mat);
+  earth = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 96), earthMat);
   scene.add(earth);
 
   const cloudMat = new THREE.MeshPhongMaterial({ transparent: true, opacity: 0.28, depthWrite: false });
@@ -139,20 +139,20 @@ function addEarth() {
 
 // ---------------------------------------------------------------- sun (visible light source)
 function addSun() {
-  const sun = new THREE.Mesh(
+  sunMesh = new THREE.Mesh(
     new THREE.SphereGeometry(2.5, 32, 32),
     new THREE.MeshBasicMaterial({ color: 0xfff4d6 })
   );
-  sun.position.copy(SUN_DIR).multiplyScalar(60);
-  scene.add(sun);
+  sunMesh.position.copy(SUN_DIR).multiplyScalar(60);
+  scene.add(sunMesh);
 
-  const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+  sunGlow = new THREE.Sprite(new THREE.SpriteMaterial({
     map: makeGlowTexture(), color: 0xffe08a, transparent: true,
     blending: THREE.AdditiveBlending, depthWrite: false,
   }));
-  glow.scale.setScalar(20);
-  glow.position.copy(sun.position);
-  scene.add(glow);
+  sunGlow.scale.setScalar(20);
+  sunGlow.position.copy(sunMesh.position);
+  scene.add(sunGlow);
 }
 
 function makeGlowTexture() {
@@ -219,6 +219,7 @@ function tick() {
   const spin = earthRotationY(simDate);          // true rotation angle for this instant
   if (earth)  earth.rotation.y  = spin;
   if (clouds) clouds.rotation.y = spin * 1.004;  // clouds drift very slightly over the ground
+  updateSun(simDate);                            // put the sun where it really is for this time
   updatePositions();
   if (highlight.visible) highlight.quaternion.copy(camera.quaternion);   // ring always faces camera
   renderer.render(scene, camera);
@@ -231,6 +232,42 @@ function earthRotationY(date) {
   let gmstHours = (18.697374558 + 24.06570982441908 * d) % 24;
   if (gmstHours < 0) gmstHours += 24;
   return gmstHours / 24 * Math.PI * 2;
+}
+
+// Sun's right ascension & declination (radians) — low-precision solar ephemeris
+function sunRaDec(date) {
+  const n = date.getTime() / 86400000 + 2440587.5 - 2451545.0;   // days since J2000
+  const L = (280.460 + 0.9856474 * n) * Math.PI / 180;           // mean longitude
+  const g = (357.528 + 0.9856003 * n) * Math.PI / 180;           // mean anomaly
+  const lambda = L + (1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g)) * Math.PI / 180;  // ecliptic lon
+  const eps = 23.439 * Math.PI / 180;                            // obliquity
+  const ra   = Math.atan2(Math.cos(eps) * Math.sin(lambda), Math.cos(lambda));
+  const decl = Math.asin(Math.sin(eps) * Math.sin(lambda));
+  return { ra, decl };
+}
+
+// lat/lon (radians) -> point on the globe, in Earth's own frame (matches the texture mapping)
+function vecFromLatLonRad(lat, lon) {
+  return new THREE.Vector3(
+    Math.cos(lat) * Math.cos(lon),
+    Math.sin(lat),
+    -Math.cos(lat) * Math.sin(lon),
+  );
+}
+
+// point the sun (light + sphere + glow + shader) at the real sub-solar location for `date`
+function updateSun(date) {
+  if (!earth || !earthMat) return;
+  const { ra, decl } = sunRaDec(date);
+  const gmst = earthRotationY(date);
+  // sub-solar point: latitude = declination, longitude = RA − GMST (east positive)
+  const local = vecFromLatLonRad(decl, ra - gmst);
+  const world = local.applyQuaternion(earth.quaternion).normalize();   // Earth has spun to `gmst`
+
+  earthMat.uniforms.sunDir.value.copy(world);
+  if (sunLight) sunLight.position.copy(world).multiplyScalar(50);
+  if (sunMesh)  sunMesh.position.copy(world).multiplyScalar(60);
+  if (sunGlow)  sunGlow.position.copy(sunMesh.position);
 }
 
 // which satellite is under the cursor right now? (-1 if none)
@@ -479,8 +516,7 @@ export function onHover(cb) {
 
 // lat/lon (degrees) -> unit vector on the globe, in Earth's own (unrotated) frame
 function latLonToVec(lat, lon) {
-  const phi = lat * Math.PI / 180, theta = lon * Math.PI / 180;
-  return new THREE.Vector3(Math.cos(phi) * Math.cos(theta), Math.sin(phi), Math.cos(phi) * Math.sin(theta));
+  return vecFromLatLonRad(lat * Math.PI / 180, lon * Math.PI / 180);
 }
 
 // place a marker at a lat/lon on Earth and select the closest satellite ("near me")
