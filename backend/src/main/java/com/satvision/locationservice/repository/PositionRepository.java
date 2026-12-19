@@ -11,16 +11,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
-import org.springframework.data.geo.Distance;
-import org.springframework.data.geo.GeoResults;
-import org.springframework.data.geo.Metrics;
-import org.springframework.data.geo.Point;
-import org.springframework.data.redis.connection.RedisGeoCommands;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.domain.geo.GeoReference;
 import org.springframework.stereotype.Repository;
 
 import com.satvision.locationservice.dto.SatellitePosition;
+import com.satvision.locationservice.store.KeyValueStore;
 
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
@@ -31,83 +25,75 @@ public class PositionRepository {
 
     private static final TypeReference<List<double[]>> POINTS = new TypeReference<>() {
     };
+    private static final double GEO_MAX_LAT = 85.05112878;
 
-    private final StringRedisTemplate redis;
+    private final KeyValueStore store;
     private final JsonMapper json;
 
-    public PositionRepository(StringRedisTemplate redis, JsonMapper json) {
-        this.redis = redis;
+    public PositionRepository(KeyValueStore store, JsonMapper json) {
+        this.store = store;
         this.json = json;
     }
 
-    /** Replace the whole latest-positions hash atomically (temp hash, then RENAME). */
+    /** Replace the whole latest-positions hash and geo index atomically (temp key, then RENAME). */
     public void saveLatest(Collection<SatellitePosition> positions, Instant computedAt) {
         if (positions.isEmpty()) {
             return;
         }
         Map<String, String> map = new HashMap<>(positions.size() * 2);
+        // Sub-satellite points for the GEO index. GEO only accepts latitudes within ±85.05°, so polar points
+        // are clamped; the service re-checks the exact distance afterwards.
+        Map<String, double[]> geo = new HashMap<>(positions.size() * 2);
         for (SatellitePosition p : positions) {
-            map.put(String.valueOf(p.id()), json.writeValueAsString(p));
+            String id = String.valueOf(p.id());
+            map.put(id, json.writeValueAsString(p));
+            geo.put(id, new double[] { p.lon(), Math.max(-GEO_MAX_LAT, Math.min(GEO_MAX_LAT, p.lat())) });
         }
         String tmp = RedisKeys.tmp(RedisKeys.POS_LATEST);
-        redis.delete(tmp);
-        redis.opsForHash().putAll(tmp, map);
-        redis.rename(tmp, RedisKeys.POS_LATEST);
+        store.delete(tmp);
+        store.hPutAll(tmp, map);
+        store.rename(tmp, RedisKeys.POS_LATEST);
 
-        // Sub-satellite points in a Redis GEO set. Redis GEO only accepts latitudes within ±85.05113°,
-        // so polar points are clamped; the service re-checks the exact distance afterwards.
-        Map<String, Point> geo = new HashMap<>(positions.size() * 2);
-        for (SatellitePosition p : positions) {
-            double lat = Math.max(-85.05112878, Math.min(85.05112878, p.lat()));
-            geo.put(String.valueOf(p.id()), new Point(p.lon(), lat));
-        }
         String geoTmp = RedisKeys.tmp(RedisKeys.POS_GEO);
-        redis.delete(geoTmp);
-        redis.opsForGeo().add(geoTmp, geo);
-        redis.rename(geoTmp, RedisKeys.POS_GEO);
+        store.delete(geoTmp);
+        store.geoAddAll(geoTmp, geo);
+        store.rename(geoTmp, RedisKeys.POS_GEO);
 
-        redis.opsForValue().set(RedisKeys.POS_COMPUTED_AT, computedAt.toString());
+        store.set(RedisKeys.POS_COMPUTED_AT, computedAt.toString());
     }
 
     /** Ids whose sub-satellite point is within {@code radiusKm} of (lat, lon), with their distance, nearest first. */
     public Map<Integer, Double> geoRadius(double lat, double lon, double radiusKm) {
-        GeoResults<RedisGeoCommands.GeoLocation<String>> res = redis.opsForGeo().search(RedisKeys.POS_GEO,
-                GeoReference.fromCoordinate(lon, lat), new Distance(radiusKm, Metrics.KILOMETERS),
-                RedisGeoCommands.GeoSearchCommandArgs.newGeoSearchArgs().includeDistance().sortAscending());
         Map<Integer, Double> out = new LinkedHashMap<>();
-        if (res != null) {
-            res.getContent().forEach(r -> out.put(Integer.valueOf(r.getContent().getName()),
-                    r.getDistance().getValue()));
-        }
+        store.geoRadius(RedisKeys.POS_GEO, lat, lon, radiusKm).forEach((k, v) -> out.put(Integer.valueOf(k), v));
         return out;
     }
 
     public Optional<Instant> latestComputedAt() {
-        return Optional.ofNullable(redis.opsForValue().get(RedisKeys.POS_COMPUTED_AT)).map(Instant::parse);
+        return Optional.ofNullable(store.get(RedisKeys.POS_COMPUTED_AT)).map(Instant::parse);
     }
 
     public List<SatellitePosition> latest(Collection<Integer> ids) {
         if (ids.isEmpty()) {
             return List.of();
         }
-        List<Object> fields = ids.stream().map(String::valueOf).map(Object.class::cast).toList();
-        List<Object> values = redis.opsForHash().multiGet(RedisKeys.POS_LATEST, fields);
+        List<String> values = store.hMultiGet(RedisKeys.POS_LATEST, ids.stream().map(String::valueOf).toList());
         List<SatellitePosition> out = new ArrayList<>(values.size());
-        for (Object v : values) {
+        for (String v : values) {
             if (v != null) {
-                out.add(json.readValue((String) v, SatellitePosition.class));
+                out.add(json.readValue(v, SatellitePosition.class));
             }
         }
         return out;
     }
 
     public Optional<SatellitePosition> latest(int id) {
-        Object v = redis.opsForHash().get(RedisKeys.POS_LATEST, String.valueOf(id));
-        return Optional.ofNullable(v).map(s -> json.readValue((String) s, SatellitePosition.class));
+        return Optional.ofNullable(store.hGet(RedisKeys.POS_LATEST, String.valueOf(id)))
+                .map(s -> json.readValue(s, SatellitePosition.class));
     }
 
     public List<SatellitePosition> allLatest() {
-        return redis.<String, String>opsForHash().values(RedisKeys.POS_LATEST).stream()
+        return store.hGetAll(RedisKeys.POS_LATEST).values().stream()
                 .filter(Objects::nonNull)
                 .map(s -> json.readValue(s, SatellitePosition.class))
                 .toList();
@@ -116,11 +102,11 @@ public class PositionRepository {
     // ---- orbit ring cache ------------------------------------------------------------------------------------
 
     public Optional<List<double[]>> cachedOrbit(int id, long epochSec, int points) {
-        String v = redis.opsForValue().get(RedisKeys.orbit(id, epochSec, points));
-        return Optional.ofNullable(v).map(s -> json.readValue(s, POINTS));
+        return Optional.ofNullable(store.get(RedisKeys.orbit(id, epochSec, points)))
+                .map(s -> json.readValue(s, POINTS));
     }
 
     public void cacheOrbit(int id, long epochSec, int points, List<double[]> eci, Duration ttl) {
-        redis.opsForValue().set(RedisKeys.orbit(id, epochSec, points), json.writeValueAsString(eci), ttl);
+        store.set(RedisKeys.orbit(id, epochSec, points), json.writeValueAsString(eci), ttl);
     }
 }

@@ -34,14 +34,17 @@ jobs:
             mkdir -p logs
             LOG_FILE="logs/satvision-$(date +'%Y-%m-%d').log"
 
-            echo "🔎 Checking Redis..."
-            REDIS_HOST_CFG="$(grep -E '^REDIS_HOST=' .env 2>/dev/null | cut -d= -f2- || true)"
-            REDIS_PORT_CFG="$(grep -E '^REDIS_PORT=' .env 2>/dev/null | cut -d= -f2- || true)"
-            if command -v redis-cli >/dev/null 2>&1; then
-              redis-cli -h "${REDIS_HOST_CFG:-localhost}" -p "${REDIS_PORT_CFG:-6379}" ping \
-                || echo "⚠️ Redis did not answer PING; the app will report Redis DOWN"
-            else
-              echo "ℹ️ redis-cli not installed here; skipping Redis check"
+            STORE_TYPE_CFG="$(grep -E '^STORE_TYPE=' .env 2>/dev/null | cut -d= -f2- || true)"
+            echo "🗄️ Store type: ${STORE_TYPE_CFG:-memory} (set STORE_TYPE in .env)"
+            if [ "${STORE_TYPE_CFG:-memory}" = "redis" ]; then
+              REDIS_HOST_CFG="$(grep -E '^REDIS_HOST=' .env 2>/dev/null | cut -d= -f2- || true)"
+              REDIS_PORT_CFG="$(grep -E '^REDIS_PORT=' .env 2>/dev/null | cut -d= -f2- || true)"
+              if command -v redis-cli >/dev/null 2>&1; then
+                redis-cli -h "${REDIS_HOST_CFG:-localhost}" -p "${REDIS_PORT_CFG:-6379}" ping \
+                  || echo "⚠️ Redis did not answer PING; the app falls back to in-memory if STORE_FALLBACK_TO_MEMORY=true"
+              else
+                echo "ℹ️ redis-cli not installed here; skipping Redis check"
+              fi
             fi
 
             echo "🛑 Stopping anything listening on port $PORT..."

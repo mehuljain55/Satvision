@@ -10,11 +10,21 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  */
 @ConfigurationProperties(prefix = "satvision")
 public record SatVisionProperties(
+        Store store,
         Source source,
         Etl etl,
         Positions positions,
         Tracking tracking,
         Cors cors) {
+
+    /**
+     * Storage backend.
+     *
+     * @param type             "memory" (default) or "redis"
+     * @param fallbackToMemory with type=redis: use memory if Redis is unreachable at startup (default true)
+     */
+    public record Store(String type, boolean fallbackToMemory) {
+    }
 
     /** Open data source: CelesTrak GP (TLE) API. No API key needed. */
     public record Source(String baseUrl, String userAgent, Duration timeout, List<GroupDef> groups) {

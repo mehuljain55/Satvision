@@ -15,6 +15,7 @@ import com.satvision.locationservice.etl.EtlReport;
 import com.satvision.locationservice.etl.EtlService;
 import com.satvision.locationservice.service.PositionStreamHub;
 import com.satvision.locationservice.service.SatelliteService;
+import com.satvision.locationservice.store.KeyValueStore;
 
 @RestController
 @RequestMapping("/api")
@@ -23,11 +24,13 @@ public class AdminController {
     private final SatelliteService satellites;
     private final EtlService etl;
     private final PositionStreamHub hub;
+    private final KeyValueStore store;
 
-    public AdminController(SatelliteService satellites, EtlService etl, PositionStreamHub hub) {
+    public AdminController(SatelliteService satellites, EtlService etl, PositionStreamHub hub, KeyValueStore store) {
         this.satellites = satellites;
         this.etl = etl;
         this.hub = hub;
+        this.store = store;
     }
 
     /** Filter chips: group id, label, colour, count, data source. */
@@ -40,7 +43,7 @@ public class AdminController {
     public Map<String, Object> etlStatus() {
         EtlReport last = etl.lastReport();
         return Map.of("running", etl.isRunning(), "streamSubscribers", hub.subscriberCount(),
-                "lastRun", last == null ? Map.of() : last);
+                "store", store.type(), "lastRun", last == null ? Map.of() : last);
     }
 
     /** Run the ETL now, synchronously (takes a few seconds; Starlink is the large group). */

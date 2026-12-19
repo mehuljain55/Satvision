@@ -4,7 +4,8 @@
       "Read(//c/Users/mehul/.m2/repository/org/springframework/boot/**)",
       "PowerShell($j=\"$HOME\\\\.m2\\\\repository\\\\com\\\\github\\\\davidmoten\\\\predict4java\\\\1.3.1\\\\predict4java-1.3.1.jar\"; javap -cp $j com.github.amsacode.predict4java.Satellite com.github.amsacode.predict4java.SatPos com.github.amsacode.predict4java.TLE com.github.amsacode.predict4java.AbstractSatellite com.github.amsacode.predict4java.SatelliteFactory 'com.github.amsacode.predict4java.AbstractSatellite$Vector4' com.github.amsacode.predict4java.GroundStationPosition)",
       "PowerShell(node --version)",
-      "PowerShell(npm --version)"
+      "PowerShell(npm --version)",
+      "Read(//c/Users/mehul/Desktop/SattVision/backned_doc/**)"
     ]
   }
 }

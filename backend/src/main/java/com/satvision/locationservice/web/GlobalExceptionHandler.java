@@ -45,7 +45,8 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(DataAccessException.class)
     ResponseEntity<ApiError> redisDown(DataAccessException e, HttpServletRequest req) {
         log.warn("Data store error on {}: {}", req.getRequestURI(), e.getMessage());
-        return error(HttpStatus.SERVICE_UNAVAILABLE, "Data store unavailable (is Redis running?)", req);
+        return error(HttpStatus.SERVICE_UNAVAILABLE,
+                "Data store unavailable (Redis down? Use satvision.store.type=memory or enable fallback)", req);
     }
 
     private static ResponseEntity<ApiError> error(HttpStatus status, String message, HttpServletRequest req) {

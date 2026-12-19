@@ -1,14 +1,15 @@
 # SatVision backend (locationservice)
 
 Spring Boot service behind the SatVision 3D satellite explorer. It pulls open satellite data, keeps the
-catalogue and live positions in Redis, and serves REST and Server-Sent Events APIs for the Three.js frontend.
+catalogue and live positions in a store (**in-memory by default, Redis optional**), and serves REST and
+Server-Sent Events APIs for the Three.js frontend.
 
 - **Data source:** [CelesTrak GP API](https://celestrak.org/NORAD/elements/) (free, no API key). Groups:
   stations, brightest, Starlink, GPS and weather, about 10,800 satellites.
 - **Orbit model:** SGP4/SDP4 through [predict4java](https://github.com/davidmoten/predict4java), plus our own
   ECI/ECEF/scene conversions (`orbit/GeoMath`).
-- **Store:** Redis holds entities, groups, the search index, live positions, the geo index, followed trails and
-  cached orbit rings.
+- **Store:** holds entities, groups, the search index, live positions, the geo index, followed trails and
+  cached orbit rings. Toggle it with `satvision.store.type` (`memory` by default, or `redis`). See [Storage](#storage-memory-or-redis).
 - **Base URL:** `http://<host>:8081/satvision` (port `8081`, context path `/satvision`).
 
 Frontend integration docs are in [`../backned_doc/`](../backned_doc/README.md).
@@ -22,15 +23,38 @@ Frontend integration docs are in [`../backned_doc/`](../backned_doc/README.md).
 | Need | Version | Notes |
 |---|---|---|
 | Java | 17+ | builds with the bundled Maven wrapper |
-| Redis | 6.2+ | `GEOSEARCH` is used; any Redis or Redis-compatible server (Redis Stack, Memurai on Windows, ElastiCache, Upstash, ...) |
+| Redis | 6.2+ | **optional**, only for `STORE_TYPE=redis` (`GEOSEARCH` is used; Redis, Memurai, ElastiCache, Upstash, ...) |
 | Outbound HTTPS | to `celestrak.org` | optional; without it the bundled sample TLEs are loaded |
 
 ### Build
 
 ```bash
 ./mvnw clean package          # Windows: mvnw.cmd clean package
-# -> target/locationservice-0.0.1-SNAPSHOT.jar  (runs 12 unit tests; no Redis needed)
+# -> target/locationservice-0.0.1-SNAPSHOT.jar  (runs 20 tests; no Redis or network needed)
 ```
+
+### Storage: memory or Redis
+
+Set it in `application.properties` (or with env vars):
+
+```properties
+satvision.store.type=memory              # default: in-process, no Redis needed   (env STORE_TYPE)
+satvision.store.fallback-to-memory=true  # with type=redis: use memory if Redis is down at startup (env STORE_FALLBACK_TO_MEMORY)
+```
+
+| | `memory` (default) | `redis` |
+|---|---|---|
+| External dependency | none | Redis 6.2+ |
+| Data after restart | reloaded by the startup ETL (about 20 s) | kept |
+| Several app instances | each has its own copy | shared |
+| Redis down at startup | n/a | falls back to memory with a warning (or fails if `fallback-to-memory=false`) |
+| Memory use | about 310 MB process for 10.8k satellites | lower JVM heap, about 25 MB in Redis |
+
+The active store shows in `/actuator/health` (`components.store.details.type`) and `/api/etl/status` (`store`).
+The fallback is decided **at startup**: if Redis goes down while the app is running, requests return 503 until it comes back.
+
+All storage goes through `store/KeyValueStore` (`InMemoryKeyValueStore` / `RedisKeyValueStore`), so the rest of the
+code doesn't change when you switch.
 
 ### Run the JAR
 
@@ -42,27 +66,32 @@ Override settings with environment variables or `--property=value`:
 
 | Env var / property | Default | Purpose |
 |---|---|---|
+| `STORE_TYPE` | `memory` | `memory` or `redis` |
+| `STORE_FALLBACK_TO_MEMORY` | `true` | with `redis`: run in memory if Redis is unreachable at startup |
 | `REDIS_HOST` | `localhost` | Redis host |
 | `REDIS_PORT` | `6379` | Redis port |
 | `REDIS_PASSWORD` | *(empty)* | Redis password |
 | `SERVER_PORT` | `8081` | HTTP port |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:*,http://127.0.0.1:*,null` | comma-separated origin patterns; add your frontend's deployed origin |
 | `ETL_CRON` | `0 0 */6 * * *` | ETL schedule (CelesTrak asks for no more than one download per group every 2 h) |
-| `POSITIONS_TICK_MS` | `5000` | how often live positions are recomputed and written to Redis |
+| `POSITIONS_TICK_MS` | `5000` | how often live positions are recomputed and written to the store |
 | `POSITIONS_ENABLED` | `true` | turn the live tick off (for example on a tiny instance) |
 
 Example on a server:
 
 ```bash
-REDIS_HOST=10.0.0.5 REDIS_PASSWORD=secret \
-CORS_ALLOWED_ORIGINS=https://satvision.example.com \
-java -Xms256m -Xmx768m -jar locationservice-0.0.1-SNAPSHOT.jar
+# default: in-memory, no Redis
+CORS_ALLOWED_ORIGINS=https://satvision.example.com java -Xms256m -Xmx768m -jar locationservice-0.0.1-SNAPSHOT.jar
+
+# with Redis
+STORE_TYPE=redis REDIS_HOST=10.0.0.5 REDIS_PASSWORD=secret \
+CORS_ALLOWED_ORIGINS=https://satvision.example.com java -Xms256m -Xmx768m -jar locationservice-0.0.1-SNAPSHOT.jar
 ```
 
 ### Check it
 
 ```bash
-curl http://localhost:8081/satvision/actuator/health        # status UP, includes the Redis check
+curl http://localhost:8081/satvision/actuator/health        # status UP; components.store shows memory or redis
 curl http://localhost:8081/satvision/api/etl/status         # last ETL run, per-group counts
 curl "http://localhost:8081/satvision/api/satellites/search?q=iss"
 ```
@@ -87,8 +116,8 @@ There are two workflows in `.github/workflows/`, the same pattern as the HRMS ba
 **One-time server setup**
 
 ```bash
-sudo apt install -y openjdk-17-jre-headless redis-server curl   # Redis must be running (Docker isn't needed)
-sudo systemctl enable --now redis-server
+sudo apt install -y openjdk-17-jre-headless curl          # enough for the default in-memory store
+# only for STORE_TYPE=redis:  sudo apt install -y redis-server && sudo systemctl enable --now redis-server
 sudo mkdir -p /opt/satvision_backend && sudo chown $USER:$USER /opt/satvision_backend
 cp .env.example /opt/satvision_backend/.env      # then edit REDIS_*, CORS_ALLOWED_ORIGINS
 ```
@@ -109,7 +138,7 @@ Logs: `/opt/satvision_backend/logs/satvision-YYYY-MM-DD.log`.
 
 ```
             Extract                  Transform                        Load
-CelesTrak ───────────► TleParser ─────────────────► EtlService ───────────────► Redis
+CelesTrak ───────────► TleParser ─────────────────► EtlService ───────────────► Store (memory | Redis)
 (or fallback/*.tle)    checksum, epoch, derived     merge groups, atomic        sv:sat:*, sv:group:*,
                        elements, orbit class        swap, lock, report          sv:idx:name, sv:groups
                                                                                      │
@@ -140,9 +169,9 @@ CelesTrak ───────────► TleParser ───────�
 - **Concurrency:** `SET NX` lock `sv:etl:lock` (10 min), so it is safe to run several instances.
 - **Expiry:** entities have a 7-day TTL, so objects that leave every group age out on their own.
 
-### Redis keys
+### Store keys
 
-See `repository/RedisKeys.java`. In summary:
+The same keys are used in both stores (Redis-style names, in-memory maps in memory mode). See `repository/RedisKeys.java`. In summary:
 
 | Key | Type | Content |
 |---|---|---|
@@ -202,11 +231,14 @@ All paths are under `/satvision`. Full reference with examples: [`../backned_doc
 - `ObserverMathTest`: overhead is 90° elevation, the azimuth compass is correct, and far satellites are below the horizon.
 - `TrackLabelTest`: human-readable time labels.
 - `LocationserviceApplicationTests`: the Spring context wires up without Redis.
+- `InMemoryKeyValueStoreTest`: the in-memory store matches the Redis behaviour the code relies on (TTL, RENAME, lex order, capped lists, geo radius).
+- `InMemoryEndToEndTest`: full flow in memory mode, offline (ETL from fallback, tick, search, track, follow and trail, zones, overhead, region).
+- `RedisFallbackTest`: `store.type=redis` with Redis unreachable starts in memory, and health shows it.
 
 ## 5. Known limits
 
 - SGP4 accuracy is about 1 km near the TLE epoch and drifts by a few km a day. Each track response includes `tleAgeDays` and `accuracyHint`.
-- Polar points are clamped to ±85.05° in the Redis GEO index, so region queries centred on the poles are approximate.
+- Polar points are clamped to ±85.05° in the GEO index, so region queries centred on the poles are approximate.
 - `/api/positions?group=starlink` returns about 10,500 positions (about 1.5 MB). For 60 fps animation, propagate
   on the client from `/api/satellites` TLEs, as the frontend guide describes.
 - No authentication yet. Put `/api/etl/run` behind your gateway or a firewall when you deploy publicly.

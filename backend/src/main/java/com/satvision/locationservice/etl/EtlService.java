@@ -16,7 +16,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -26,15 +25,16 @@ import com.satvision.locationservice.domain.Satellite;
 import com.satvision.locationservice.dto.Responses.GroupSummary;
 import com.satvision.locationservice.repository.RedisKeys;
 import com.satvision.locationservice.repository.SatelliteRepository;
+import com.satvision.locationservice.store.KeyValueStore;
 
 import tools.jackson.databind.json.JsonMapper;
 
 /**
  * ETL pipeline: Extract (CelesTrak or the bundled fallback), Transform (parse, validate, derive elements,
- * merge groups), Load (Redis entities, groups, search index, catalogue version).
+ * merge groups), Load (entities, groups, search index, catalogue version) into the configured store.
  *
  * Runs on startup (in the background) and on a cron schedule; it can also be triggered from
- * {@code POST /api/etl/run}. A Redis lock stops two instances from running it at the same time.
+ * {@code POST /api/etl/run}. A store lock stops two instances from running it at the same time.
  * If a group fails to download, its previous data is kept. If there is no previous data, the bundled sample is loaded.
  */
 @Service
@@ -44,16 +44,16 @@ public class EtlService {
 
     private final CelesTrakClient client;
     private final SatelliteRepository repo;
-    private final StringRedisTemplate redis;
+    private final KeyValueStore store;
     private final JsonMapper json;
     private final SatVisionProperties props;
     private final AtomicBoolean running = new AtomicBoolean(false);
 
-    public EtlService(CelesTrakClient client, SatelliteRepository repo, StringRedisTemplate redis, JsonMapper json,
+    public EtlService(CelesTrakClient client, SatelliteRepository repo, KeyValueStore store, JsonMapper json,
             SatVisionProperties props) {
         this.client = client;
         this.repo = repo;
-        this.redis = redis;
+        this.store = store;
         this.json = json;
         this.props = props;
     }
@@ -92,16 +92,16 @@ public class EtlService {
             throw new IllegalStateException("ETL already running in this instance");
         }
         String runId = UUID.randomUUID().toString().substring(0, 8);
-        Boolean locked = redis.opsForValue().setIfAbsent(RedisKeys.ETL_LOCK, runId, Duration.ofMinutes(10));
-        if (!Boolean.TRUE.equals(locked)) {
+        boolean locked = store.setIfAbsent(RedisKeys.ETL_LOCK, runId, Duration.ofMinutes(10));
+        if (!locked) {
             running.set(false);
             throw new IllegalStateException("ETL already running in another instance");
         }
         try {
             return doRun(runId, trigger);
         } finally {
-            if (runId.equals(redis.opsForValue().get(RedisKeys.ETL_LOCK))) {
-                redis.delete(RedisKeys.ETL_LOCK);
+            if (runId.equals(store.get(RedisKeys.ETL_LOCK))) {
+                store.delete(RedisKeys.ETL_LOCK);
             }
             running.set(false);
         }
@@ -186,7 +186,7 @@ public class EtlService {
         boolean anyDegraded = results.stream().anyMatch(r -> !"celestrak".equals(r.source()));
         String status = anyFailed ? "PARTIAL" : anyDegraded ? "DEGRADED" : "OK";
         EtlReport report = new EtlReport(runId, started, Instant.now(), status, merged.size(), results);
-        redis.opsForValue().set(RedisKeys.ETL_LAST, json.writeValueAsString(report));
+        store.set(RedisKeys.ETL_LAST, json.writeValueAsString(report));
         log.info("ETL {} finished: {} satellites, status {}", runId, merged.size(), status);
         return report;
     }
@@ -201,7 +201,7 @@ public class EtlService {
     }
 
     public EtlReport lastReport() {
-        String v = redis.opsForValue().get(RedisKeys.ETL_LAST);
+        String v = store.get(RedisKeys.ETL_LAST);
         return v == null ? null : json.readValue(v, EtlReport.class);
     }
 }

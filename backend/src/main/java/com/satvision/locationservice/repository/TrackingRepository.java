@@ -5,11 +5,12 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Repository;
 
 import com.satvision.locationservice.dto.SatellitePosition;
+import com.satvision.locationservice.store.KeyValueStore;
 
 import tools.jackson.databind.json.JsonMapper;
 
@@ -17,24 +18,24 @@ import tools.jackson.databind.json.JsonMapper;
 @Repository
 public class TrackingRepository {
 
-    private final StringRedisTemplate redis;
+    private final KeyValueStore store;
     private final JsonMapper json;
 
-    public TrackingRepository(StringRedisTemplate redis, JsonMapper json) {
-        this.redis = redis;
+    public TrackingRepository(KeyValueStore store, JsonMapper json) {
+        this.store = store;
         this.json = json;
     }
 
     public void follow(int id, Instant until) {
-        redis.opsForZSet().add(RedisKeys.TRACK_ACTIVE, String.valueOf(id), until.toEpochMilli());
+        store.zAdd(RedisKeys.TRACK_ACTIVE, String.valueOf(id), until.toEpochMilli());
     }
 
     public void unfollow(int id) {
-        redis.opsForZSet().remove(RedisKeys.TRACK_ACTIVE, String.valueOf(id));
+        store.zRem(RedisKeys.TRACK_ACTIVE, String.valueOf(id));
     }
 
     public Optional<Instant> followingUntil(int id, Instant now) {
-        Double score = redis.opsForZSet().score(RedisKeys.TRACK_ACTIVE, String.valueOf(id));
+        Double score = store.zScore(RedisKeys.TRACK_ACTIVE, String.valueOf(id));
         if (score == null || score < now.toEpochMilli()) {
             return Optional.empty();
         }
@@ -43,24 +44,23 @@ public class TrackingRepository {
 
     /** Drops expired follows, then returns the ids still followed. */
     public Set<Integer> activeIds(Instant now) {
-        redis.opsForZSet().removeRangeByScore(RedisKeys.TRACK_ACTIVE, 0, now.toEpochMilli());
-        Set<String> ids = redis.opsForZSet().range(RedisKeys.TRACK_ACTIVE, 0, -1);
-        return ids == null ? Set.of() : ids.stream().map(Integer::valueOf).collect(java.util.stream.Collectors.toSet());
+        store.zRemRangeByScore(RedisKeys.TRACK_ACTIVE, 0, now.toEpochMilli());
+        return store.zRange(RedisKeys.TRACK_ACTIVE).stream().map(Integer::valueOf).collect(Collectors.toSet());
     }
 
     public void appendTrail(SatellitePosition p, int maxPoints, Duration ttl) {
         String key = RedisKeys.trail(p.id());
-        redis.opsForList().rightPush(key, json.writeValueAsString(p));
-        redis.opsForList().trim(key, -maxPoints, -1);
-        redis.expire(key, ttl);
+        store.rPush(key, json.writeValueAsString(p));
+        store.lKeepLast(key, maxPoints);
+        store.expire(key, ttl);
     }
 
     public List<SatellitePosition> trail(int id) {
-        List<String> raw = redis.opsForList().range(RedisKeys.trail(id), 0, -1);
-        return raw == null ? List.of() : raw.stream().map(s -> json.readValue(s, SatellitePosition.class)).toList();
+        return store.lRange(RedisKeys.trail(id)).stream()
+                .map(s -> json.readValue(s, SatellitePosition.class)).toList();
     }
 
     public void clearTrail(int id) {
-        redis.delete(RedisKeys.trail(id));
+        store.delete(RedisKeys.trail(id));
     }
 }
