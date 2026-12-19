@@ -1,0 +1,212 @@
+# SatVision backend (locationservice)
+
+Spring Boot service behind the SatVision 3D satellite explorer. It pulls open satellite data, keeps the
+catalogue and live positions in Redis, and serves REST and Server-Sent Events APIs for the Three.js frontend.
+
+- **Data source:** [CelesTrak GP API](https://celestrak.org/NORAD/elements/) (free, no API key). Groups:
+  stations, brightest, Starlink, GPS and weather, about 10,800 satellites.
+- **Orbit model:** SGP4/SDP4 through [predict4java](https://github.com/davidmoten/predict4java), plus our own
+  ECI/ECEF/scene conversions (`orbit/GeoMath`).
+- **Store:** Redis holds entities, groups, the search index, live positions, the geo index, followed trails and
+  cached orbit rings.
+- **Base URL:** `http://<host>:8081/satvision` (port `8081`, context path `/satvision`).
+
+Frontend integration docs are in [`../backned_doc/`](../backned_doc/README.md).
+
+---
+
+## 1. Run it
+
+### Prerequisites
+
+| Need | Version | Notes |
+|---|---|---|
+| Java | 17+ | builds with the bundled Maven wrapper |
+| Redis | 6.2+ | `GEOSEARCH` is used; any Redis or Redis-compatible server (Redis Stack, Memurai on Windows, ElastiCache, Upstash, ...) |
+| Outbound HTTPS | to `celestrak.org` | optional; without it the bundled sample TLEs are loaded |
+
+### Build
+
+```bash
+./mvnw clean package          # Windows: mvnw.cmd clean package
+# -> target/locationservice-0.0.1-SNAPSHOT.jar  (runs 12 unit tests; no Redis needed)
+```
+
+### Run the JAR
+
+```bash
+java -jar target/locationservice-0.0.1-SNAPSHOT.jar
+```
+
+Override settings with environment variables or `--property=value`:
+
+| Env var / property | Default | Purpose |
+|---|---|---|
+| `REDIS_HOST` | `localhost` | Redis host |
+| `REDIS_PORT` | `6379` | Redis port |
+| `REDIS_PASSWORD` | *(empty)* | Redis password |
+| `SERVER_PORT` | `8081` | HTTP port |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:*,http://127.0.0.1:*,null` | comma-separated origin patterns; add your frontend's deployed origin |
+| `ETL_CRON` | `0 0 */6 * * *` | ETL schedule (CelesTrak asks for no more than one download per group every 2 h) |
+| `POSITIONS_TICK_MS` | `5000` | how often live positions are recomputed and written to Redis |
+| `POSITIONS_ENABLED` | `true` | turn the live tick off (for example on a tiny instance) |
+
+Example on a server:
+
+```bash
+REDIS_HOST=10.0.0.5 REDIS_PASSWORD=secret \
+CORS_ALLOWED_ORIGINS=https://satvision.example.com \
+java -Xms256m -Xmx768m -jar locationservice-0.0.1-SNAPSHOT.jar
+```
+
+### Check it
+
+```bash
+curl http://localhost:8081/satvision/actuator/health        # status UP, includes the Redis check
+curl http://localhost:8081/satvision/api/etl/status         # last ETL run, per-group counts
+curl "http://localhost:8081/satvision/api/satellites/search?q=iss"
+```
+
+On startup the ETL runs in the background. Live CelesTrak data takes about 20 s; `/api/etl/status` shows
+`lastRun.status = OK` when it is done. The position tick starts writing positions within a few seconds after that.
+
+---
+
+## 1b. Deploy (GitHub Actions → VPS)
+
+There are two workflows in `.github/workflows/`, the same pattern as the HRMS backend:
+
+| Workflow | Trigger | What it does |
+|---|---|---|
+| **SatVision Production Deployment** (`Production-deploy.yml`) | manual (*Actions → Run workflow*) | builds with Java 17 and runs the unit tests, then copies the JAR to `/opt/satvision_backend/satvision.jar` over SCP. The previous JAR is kept as `satvision.jar.prev`. |
+| **SatVision Production Restart** (`Production-Task-Update.yml`) | automatically after a successful deploy, or manually | frees port 8081, starts the JAR with `nohup` and `/opt/satvision_backend/.env`, then **waits for `/satvision/actuator/health` = UP**. If the service is not healthy within 90 s, it fails and prints the last 80 log lines. |
+
+**GitHub secrets** (*Settings → Secrets and variables → Actions*): `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`
+(the same names as HRMS, so the same values work if it's the same server).
+
+**One-time server setup**
+
+```bash
+sudo apt install -y openjdk-17-jre-headless redis-server curl   # Redis must be running (Docker isn't needed)
+sudo systemctl enable --now redis-server
+sudo mkdir -p /opt/satvision_backend && sudo chown $USER:$USER /opt/satvision_backend
+cp .env.example /opt/satvision_backend/.env      # then edit REDIS_*, CORS_ALLOWED_ORIGINS
+```
+
+The `VPS_USER` needs passwordless `sudo` for `mkdir/chown/lsof/ss/kill/systemctl` (same as HRMS).
+Logs: `/opt/satvision_backend/logs/satvision-YYYY-MM-DD.log`.
+
+**Rollback:** `cd /opt/satvision_backend && mv satvision.jar.prev satvision.jar`, then run the
+*SatVision Production Restart* workflow manually.
+
+**Reverse proxy (optional):** everything is under `/satvision`, so nginx only needs
+`location /satvision/ { proxy_pass http://127.0.0.1:8081; proxy_buffering off; }`.
+`proxy_buffering off` keeps the SSE stream (`/api/positions/stream`) live.
+
+---
+
+## 2. Architecture
+
+```
+            Extract                  Transform                        Load
+CelesTrak ───────────► TleParser ─────────────────► EtlService ───────────────► Redis
+(or fallback/*.tle)    checksum, epoch, derived     merge groups, atomic        sv:sat:*, sv:group:*,
+                       elements, orbit class        swap, lock, report          sv:idx:name, sv:groups
+                                                                                     │
+   every 5 s: PositionTickService ◄──── SatelliteCatalog (in-memory copy) ◄──────────┘
+        │  SGP4 for every satellite → sv:pos:latest (hash) + sv:pos:geo (GEO)
+        │  followed satellites       → sv:trail:{id} (capped list)
+        └─ SSE fan-out               → /api/positions/stream
+```
+
+| Package | What it contains |
+|---|---|
+| `domain` | `Satellite` entity, `OrbitClass` (LEO/MEO/GEO/HEO), `Zone` (3D altitude shells and Van Allen belts) |
+| `etl` | `CelesTrakClient` (extract + fallback), `TleParser` (transform), `EtlService` (orchestration, schedule, lock), `EtlReport` |
+| `orbit` | `OrbitPropagator` (SGP4 + speed), `GeoMath` (GMST, WGS84, ECI↔ECEF, scene mapping), `ObserverMath` (azimuth/elevation) |
+| `repository` | `RedisKeys` (every key in one place), `SatelliteRepository`, `PositionRepository`, `TrackingRepository` |
+| `service` | `SatelliteService`, `TrackingService` (click → track / follow), `ZoneService`, `SkyService` (above me / passes), `PositionTickService`, `PositionStreamHub`, `SatelliteCatalog` |
+| `web` | REST controllers + `GlobalExceptionHandler` (uniform `ApiError` JSON) |
+
+### ETL behaviour
+
+- **Schedule:** on startup (background thread) and on `satvision.etl.cron`; manual trigger with `POST /api/etl/run`.
+- **Per group:** fetch → parse → validate (checksums, matching ids, line length) → derive period, apogee, perigee,
+  semi-major axis and orbit class.
+- **Merge:** a satellite in several groups (for example the ISS in `stations` and `visual`) is stored once, with `groups = [..]`.
+- **Atomic load:** group sets and the name index are written to `:tmp` keys and `RENAME`d, so readers never see half a load.
+- **Failure handling:** if a download fails, the group keeps its previous data (`source: kept`). If no data exists yet,
+  it loads `src/main/resources/fallback/{group}.tle` (`source: fallback`). Status is `OK`, `DEGRADED` or `PARTIAL`.
+- **Concurrency:** `SET NX` lock `sv:etl:lock` (10 min), so it is safe to run several instances.
+- **Expiry:** entities have a 7-day TTL, so objects that leave every group age out on their own.
+
+### Redis keys
+
+See `repository/RedisKeys.java`. In summary:
+
+| Key | Type | Content |
+|---|---|---|
+| `sv:sat:{id}` | string | JSON `Satellite` |
+| `sv:group:{group}` | set | NORAD ids |
+| `sv:groups` | hash | group → JSON summary (count, source, updatedAt) |
+| `sv:idx:name` | zset | `"lower name\|id"`, used for prefix (ZRANGEBYLEX) and substring (ZSCAN) search |
+| `sv:catalog:version` | string | bumped after each load |
+| `sv:pos:latest` | hash | id → JSON live position |
+| `sv:pos:geo` | geo | sub-satellite points for region queries |
+| `sv:pos:computedAt` | string | tick time |
+| `sv:track:active` | zset | followed ids, score = expiry |
+| `sv:trail:{id}` | list | recorded positions (max 720 = 1 h at 5 s) |
+| `sv:orbit:{id}:{epoch}:{n}` | string | cached orbit ring (10 min TTL) |
+| `sv:etl:last` / `sv:etl:lock` | string | last report / run lock |
+
+Memory: about 25 MB for the full catalogue plus live positions.
+
+---
+
+## 3. API overview
+
+All paths are under `/satvision`. Full reference with examples: [`../backned_doc/API_REFERENCE.md`](../backned_doc/API_REFERENCE.md).
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/groups` | filter chips (counts, colours) |
+| GET | `/api/satellites?group=` | catalogue with TLEs (client-side propagation) |
+| GET | `/api/satellites/search` | name or NORAD search with filters and paging |
+| GET | `/api/satellites/{id}` | info panel: entity + current position |
+| GET | `/api/satellites/{id}/position?at=` | position at any time |
+| GET | `/api/satellites/{id}/track` | click: past and future path with time labels |
+| GET | `/api/satellites/{id}/orbit` | full orbit ring for 3D |
+| GET | `/api/positions` | live snapshot (or `?at=` time travel) |
+| GET | `/api/positions/stream` | SSE live positions |
+| POST/DELETE | `/api/tracking/{id}` | start/stop server-side trail recording |
+| GET | `/api/tracking/{id}/trail` | recorded trail |
+| GET | `/api/zones` | 3D altitude shells + live counts |
+| GET | `/api/zones/{zone}/satellites` | who is in a zone |
+| GET | `/api/zones/region` | 3D cylinder query |
+| GET | `/api/sky/overhead` | satellites above the user's GPS location |
+| GET | `/api/sky/passes/{id}` | next passes over the user |
+| GET | `/api/etl/status`, POST `/api/etl/run` | ETL ops |
+| GET | `/actuator/health` | health |
+
+---
+
+## 4. Tests
+
+```bash
+./mvnw test
+```
+
+- `OrbitPhysicsTest`: real TLEs. The ISS is at 370–440 km and 7.55–7.75 km/s, with latitude bounded by its 51.6°
+  inclination. GPS is at about 20,200 km and 3.87 km/s. The orbit ring closes. Checksums are validated.
+  The scene axes match Three.js.
+- `ObserverMathTest`: overhead is 90° elevation, the azimuth compass is correct, and far satellites are below the horizon.
+- `TrackLabelTest`: human-readable time labels.
+- `LocationserviceApplicationTests`: the Spring context wires up without Redis.
+
+## 5. Known limits
+
+- SGP4 accuracy is about 1 km near the TLE epoch and drifts by a few km a day. Each track response includes `tleAgeDays` and `accuracyHint`.
+- Polar points are clamped to ±85.05° in the Redis GEO index, so region queries centred on the poles are approximate.
+- `/api/positions?group=starlink` returns about 10,500 positions (about 1.5 MB). For 60 fps animation, propagate
+  on the client from `/api/satellites` TLEs, as the frontend guide describes.
+- No authentication yet. Put `/api/etl/run` behind your gateway or a firewall when you deploy publicly.

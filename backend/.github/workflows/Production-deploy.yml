@@ -1,0 +1,72 @@
+name: SatVision Production Deployment
+# Build the JAR and upload it to the VPS. When this succeeds, "SatVision Production Restart"
+# (Production-Task-Update.yml) runs automatically and restarts the service.
+on:
+  workflow_dispatch:
+
+jobs:
+  build-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17 (Maven cache)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Build backend (with unit tests; they need no Redis or network)
+        run: |
+          chmod +x mvnw
+          ./mvnw -B clean package
+
+      - name: Prepare JAR (exclude *.original)
+        run: |
+          set -e
+          echo "📦 Target directory contents:"
+          ls -la target
+          JAR=$(ls target/*.jar | grep -v '\.original' | head -n1)
+          if [ -z "$JAR" ]; then
+            echo "❌ ERROR: JAR not found"
+            exit 1
+          fi
+          cp "$JAR" satvision.jar
+          echo "✅ Prepared JAR:"
+          ls -l satvision.jar
+
+      - name: Ensure /opt/satvision_backend exists
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            sudo mkdir -p /opt/satvision_backend/logs
+            sudo chown -R ${{ secrets.VPS_USER }}:${{ secrets.VPS_USER }} /opt/satvision_backend
+            ls -la /opt/satvision_backend
+
+      - name: Back up previous JAR
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            cd /opt/satvision_backend
+            if [ -f satvision.jar ]; then
+              mv -f satvision.jar satvision.jar.prev
+              echo "🗄️ Previous JAR kept as satvision.jar.prev (for rollback)"
+            fi
+
+      - name: Upload new JAR to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          source: satvision.jar
+          target: /opt/satvision_backend/
+          overwrite: true
