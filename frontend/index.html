@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Orbit — 3D Satellite Explorer</title>
+  <style>
+    * { margin: 0; box-sizing: border-box; }
+    html, body { height: 100%; overflow: hidden; background: #000; color: #e8eef7;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    #gl { display: block; width: 100vw; height: 100vh; }
+    #hud { position: fixed; top: 16px; left: 16px; padding: 10px 14px;
+      background: rgba(12,18,28,.6); border: 1px solid rgba(120,160,220,.25);
+      border-radius: 10px; backdrop-filter: blur(6px); font-size: 13px; line-height: 1.5; }
+    #hud b { color: #7fb2ff; }
+    #hud small { color: #90a0b5; }
+    #info { position: fixed; top: 16px; right: 16px; min-width: 190px; padding: 12px 30px 12px 14px;
+      background: rgba(12,18,28,.78); border: 1px solid rgba(255,221,51,.4);
+      border-radius: 10px; backdrop-filter: blur(6px); font-size: 13px; line-height: 1.6;
+      display: none; }
+    #info b { color: #ffdd55; font-size: 14px; }
+    #info span { color: #90a0b5; }
+    #infoclose { position: absolute; top: 6px; right: 10px; cursor: pointer; color: #90a0b5;
+      font-size: 18px; line-height: 1; }
+    #infoclose:hover { color: #fff; }
+    #stats { position: fixed; top: 86px; left: 16px; min-width: 190px; padding: 12px 14px;
+      background: rgba(12,18,28,.72); border: 1px solid rgba(120,160,220,.3);
+      border-radius: 10px; backdrop-filter: blur(6px); font-size: 12.5px; line-height: 1.55;
+      display: none; }
+    #stats b { color: #7fb2ff; }
+    #stats span { color: #90a0b5; }
+    #stats hr { border: none; border-top: 1px solid rgba(120,160,220,.2); margin: 7px 0; }
+    #stats .row { margin-top: 6px; }
+    .btnbar { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+      display: flex; gap: 10px; }
+    .btnbar button { padding: 10px 16px; font-size: 14px; font-weight: 600; color: #04121f;
+      background: #7fb2ff; border: none; border-radius: 22px; cursor: pointer; }
+    .btnbar button:hover { background: #a8ccff; }
+    .btnbar button.on { background: #ffd24a; }
+  </style>
+</head>
+<body>
+  <canvas id="gl"></canvas>
+  <div id="hud">
+    <b>Orbit</b> — 3D Satellite Explorer<br>
+    <small>drag to rotate · scroll to zoom · hover &amp; click a satellite</small>
+  </div>
+  <div id="info"></div>
+  <div id="stats"></div>
+  <div class="btnbar">
+    <button id="allpaths">🛰 Show all paths</button>
+    <button id="nearme">📍 Nearest to me</button>
+  </div>
+
+  <!-- Three.js via importmap (served over a local http server, not file://) -->
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.161.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.161.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <!-- Bootstrap: wires data.js (friend) -> scene.js (you) through the agreed contract -->
+  <script type="module">
+    import { initScene, setSatellites, setTime, onSelect, onHover, nearestTo,
+             showAllTrails, getStats } from './scene.js';
+    import { loadSatellites } from './data.js';
+
+    const canvas = document.getElementById('gl');
+    initScene(canvas);
+
+    // persistent info panel — stays open (hover or click) until you close it with ×
+    const info = document.getElementById('info');
+    function showInfo(sat) {
+      info.style.display = 'block';
+      info.innerHTML =
+        `<span id="infoclose" title="close">×</span>` +
+        `<b>${sat.name}</b><br>` +
+        `<span>group</span> ${sat.group}<br>` +
+        `<span>altitude</span> ${Math.round(sat.altKm).toLocaleString()} km<br>` +
+        `<span>speed</span> ${sat.speedKmS.toFixed(2)} km/s` +
+        (sat.distanceKm != null ? `<br><span>distance</span> ${Math.round(sat.distanceKm).toLocaleString()} km` : '');
+      document.getElementById('infoclose').onclick = () => { info.style.display = 'none'; };
+    }
+    onSelect(showInfo);
+    onHover(sat => { if (sat) showInfo(sat); });   // ignore hover-off, so the panel persists
+
+    // "near me"
+    document.getElementById('nearme').addEventListener('click', () => {
+      if (!navigator.geolocation) { alert('Geolocation not supported by this browser.'); return; }
+      navigator.geolocation.getCurrentPosition(
+        pos => { if (!nearestTo(pos.coords.latitude, pos.coords.longitude)) alert('No satellites loaded yet.'); },
+        err => alert('Could not get your location: ' + err.message)
+      );
+    });
+
+    // "show all paths" — toggles every orbit line + the analytics panel
+    const stats = document.getElementById('stats');
+    const allBtn = document.getElementById('allpaths');
+    let pathsOn = false;
+    allBtn.addEventListener('click', () => {
+      pathsOn = !pathsOn;
+      showAllTrails(pathsOn);
+      allBtn.textContent = pathsOn ? '🛰 Hide all paths' : '🛰 Show all paths';
+      allBtn.classList.toggle('on', pathsOn);
+      if (pathsOn) { renderStats(); stats.style.display = 'block'; }
+      else stats.style.display = 'none';
+    });
+
+    function renderStats() {
+      const s = getStats();
+      let html = `<b>Analytics</b><br><span>total</span> ${s.total} satellites<hr>`;
+      for (const g of Object.keys(s.byGroup)) {
+        const b = s.byGroup[g];
+        html += `<div class="row"><b>${g}</b> — ${b.count}<br>` +
+                `<span>alt</span> ${Math.round(b.altMin).toLocaleString()}–${Math.round(b.altMax).toLocaleString()} km<br>` +
+                `<span>avg speed</span> ${(b.speedSum / b.count).toFixed(2)} km/s</div>`;
+      }
+      stats.innerHTML = html;
+    }
+
+    const sats = await loadSatellites();   // all groups
+    setSatellites(sats);
+    setTime(new Date());
+  </script>
+</body>
+</html>
