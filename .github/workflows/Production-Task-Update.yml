@@ -115,6 +115,11 @@ jobs:
               if curl -fs "$HEALTH_URL" | grep -q '"status":"UP"'; then
                 echo "✅ SatVision backend is UP on port $PORT"
                 curl -s "$HEALTH_URL"; echo
+                if curl -fs "http://localhost:$PORT/satvision/" | grep -qi '<canvas'; then
+                  echo "✅ Frontend served at http://<host>:$PORT/satvision/"
+                else
+                  echo "⚠️ API is up but the frontend page was not served"
+                fi
                 exit 0
               fi
               sleep 3

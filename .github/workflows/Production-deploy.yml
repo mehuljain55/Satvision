@@ -1,6 +1,8 @@
 name: SatVision Production Deployment
-# Build the JAR and upload it to the VPS. When this succeeds, "SatVision Production Restart"
+# Build ONE JAR that contains the backend API and the 3D frontend (backend/pom.xml packages ../frontend),
+# then upload it to the VPS. When this succeeds, "SatVision Production Restart"
 # (Production-Task-Update.yml) runs automatically and restarts the service.
+# Repo layout: backend/ (Spring Boot) + frontend/ (static Three.js app). Workflows must live at the repo root.
 on:
   workflow_dispatch:
 
@@ -17,8 +19,10 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
+          cache-dependency-path: backend/pom.xml
 
-      - name: Build backend (with unit tests; they need no Redis or network)
+      - name: Build backend + bundled frontend (with unit tests; they need no Redis or network)
+        working-directory: backend
         run: |
           chmod +x mvnw
           ./mvnw -B clean package
@@ -27,14 +31,18 @@ jobs:
         run: |
           set -e
           echo "📦 Target directory contents:"
-          ls -la target
-          JAR=$(ls target/*.jar | grep -v '\.original' | head -n1)
+          ls -la backend/target
+          JAR=$(ls backend/target/*.jar | grep -v '\.original' | head -n1)
           if [ -z "$JAR" ]; then
             echo "❌ ERROR: JAR not found"
             exit 1
           fi
+          if ! unzip -l "$JAR" | grep -q 'BOOT-INF/classes/static/index.html'; then
+            echo "❌ ERROR: frontend (static/index.html) is missing from the JAR"
+            exit 1
+          fi
           cp "$JAR" satvision.jar
-          echo "✅ Prepared JAR:"
+          echo "✅ Prepared JAR (API + frontend):"
           ls -l satvision.jar
 
       - name: Ensure /opt/satvision_backend exists

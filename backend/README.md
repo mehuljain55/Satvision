@@ -11,8 +11,25 @@ Server-Sent Events APIs for the Three.js frontend.
 - **Store:** holds entities, groups, the search index, live positions, the geo index, followed trails and
   cached orbit rings. Toggle it with `satvision.store.type` (`memory` by default, or `redis`). See [Storage](#storage-memory-or-redis).
 - **Base URL:** `http://<host>:8081/satvision` (port `8081`, context path `/satvision`).
+- **Frontend included:** the JAR also packages [`../frontend`](../frontend/README.md) as static content, so
+  `http://<host>:8081/satvision/` is the 3D app and `http://<host>:8081/satvision/api/...` is the API, on the same
+  origin with no CORS needed.
 
-Frontend integration docs are in [`../backned_doc/`](../backned_doc/README.md).
+Back to the [project README](../README.md). Frontend integration docs are in [`../backned_doc/`](../backned_doc/README.md).
+
+## Tech stack
+
+| Area | Technology |
+|---|---|
+| Language / runtime | Java 17 |
+| Framework | Spring Boot 4.2: `spring-boot-starter-webmvc`, `-validation`, `-actuator`, `-data-redis`, scheduling |
+| Build | Maven with the wrapper (`mvnw` / `mvnw.cmd`) |
+| Orbit maths | [predict4java](https://github.com/davidmoten/predict4java) 1.3 (SGP4/SDP4) + own `GeoMath` / `ObserverMath` |
+| Storage | `InMemoryKeyValueStore` (default) or Redis 6.2+ through Spring Data Redis (Lettuce) |
+| APIs | REST (JSON), Server-Sent Events (`SseEmitter`) |
+| Data | CelesTrak GP API over HTTPS (`java.net.http`), bundled TLEs in `src/main/resources/fallback/` |
+| Tests | JUnit 5, Spring Boot Test; no Redis or network needed |
+| Ops | Actuator health (with a custom `store` indicator), GitHub Actions deploy to a VPS, nginx reverse proxy |
 
 ---
 
@@ -30,8 +47,11 @@ Frontend integration docs are in [`../backned_doc/`](../backned_doc/README.md).
 
 ```bash
 ./mvnw clean package          # Windows: mvnw.cmd clean package
-# -> target/locationservice-0.0.1-SNAPSHOT.jar  (runs 20 tests; no Redis or network needed)
+# -> target/locationservice-0.0.1-SNAPSHOT.jar  (runs the tests; no Redis or network needed)
 ```
+
+The build copies `../frontend/**` (`.html`, `.js`, `.css` and images) into the JAR's `static/` folder (see
+`<resources>` in `pom.xml`). Build from inside `backend/` with the repository checked out, so `../frontend` exists.
 
 ### Storage: memory or Redis
 
@@ -91,6 +111,7 @@ CORS_ALLOWED_ORIGINS=https://satvision.example.com java -Xms256m -Xmx768m -jar l
 ### Check it
 
 ```bash
+# the 3D app:  http://localhost:8081/satvision/
 curl http://localhost:8081/satvision/actuator/health        # status UP; components.store shows memory or redis
 curl http://localhost:8081/satvision/api/etl/status         # last ETL run, per-group counts
 curl "http://localhost:8081/satvision/api/satellites/search?q=iss"
@@ -103,11 +124,12 @@ On startup the ETL runs in the background. Live CelesTrak data takes about 20 s;
 
 ## 1b. Deploy (GitHub Actions → VPS)
 
-There are two workflows in `.github/workflows/`, the same pattern as the HRMS backend:
+The workflows live at the **repository root** in [`.github/workflows/`](../.github/workflows/) (GitHub only reads
+them there). Two of them handle the backend, the same pattern as the HRMS backend:
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| **SatVision Production Deployment** (`Production-deploy.yml`) | manual (*Actions → Run workflow*) | builds with Java 17 and runs the unit tests, then copies the JAR to `/opt/satvision_backend/satvision.jar` over SCP. The previous JAR is kept as `satvision.jar.prev`. |
+| **SatVision Production Deployment** (`Production-deploy.yml`) | manual (*Actions → Run workflow*) | builds in `backend/` with Java 17 and runs the unit tests, checks that the frontend (`static/index.html`) is inside the JAR, then copies the JAR to `/opt/satvision_backend/satvision.jar` over SCP. The previous JAR is kept as `satvision.jar.prev`. |
 | **SatVision Production Restart** (`Production-Task-Update.yml`) | automatically after a successful deploy, or manually | frees port 8081, starts the JAR with `nohup` and `/opt/satvision_backend/.env`, then **waits for `/satvision/actuator/health` = UP**. If the service is not healthy within 90 s, it fails and prints the last 80 log lines. |
 
 **GitHub secrets** (*Settings → Secrets and variables → Actions*): `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`
@@ -128,9 +150,13 @@ Logs: `/opt/satvision_backend/logs/satvision-YYYY-MM-DD.log`.
 **Rollback:** `cd /opt/satvision_backend && mv satvision.jar.prev satvision.jar`, then run the
 *SatVision Production Restart* workflow manually.
 
-**Reverse proxy (optional):** everything is under `/satvision`, so nginx only needs
-`location /satvision/ { proxy_pass http://127.0.0.1:8081; proxy_buffering off; }`.
-`proxy_buffering off` keeps the SSE stream (`/api/positions/stream`) live.
+The restart also checks that the frontend page is served at `/satvision/`.
+
+**Reverse proxy (nginx):** the ready-made snippet is [`../deploy/nginx/satvision.conf`](../deploy/nginx/satvision.conf).
+It serves the frontend from `/var/www/satvision` and proxies `/satvision/api/` and `/satvision/actuator/health` to
+`127.0.0.1:8081`, with `proxy_buffering off` so the SSE stream (`/api/positions/stream`) stays live. The separate
+**SatVision Frontend Deployment** workflow installs it and publishes the frontend; see
+[frontend/README.md](../frontend/README.md#deploy). Behind nginx the page and the API share one origin, so no CORS setting is needed.
 
 ---
 

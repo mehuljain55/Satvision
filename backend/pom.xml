@@ -68,6 +68,29 @@
 	</dependencies>
 
 	<build>
+		<!--
+		  The JAR also serves the 3D frontend: ../frontend is packaged as static content, so
+		  http://host:8081/satvision/ is the app and http://host:8081/satvision/api/... is the API (same origin, no CORS).
+		  Declaring <resources> replaces Maven's default, so src/main/resources is listed explicitly.
+		-->
+		<resources>
+			<resource>
+				<directory>src/main/resources</directory>
+			</resource>
+			<resource>
+				<directory>../frontend</directory>
+				<targetPath>static</targetPath>
+				<includes>
+					<include>**/*.html</include>
+					<include>**/*.js</include>
+					<include>**/*.css</include>
+					<include>**/*.png</include>
+					<include>**/*.jpg</include>
+					<include>**/*.svg</include>
+					<include>**/*.ico</include>
+				</includes>
+			</resource>
+		</resources>
 		<plugins>
 			<plugin>
 				<groupId>org.springframework.boot</groupId>
