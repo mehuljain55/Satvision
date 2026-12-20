@@ -1,0 +1,94 @@
+name: SatVision Frontend Deployment
+# Deploys ONLY the static frontend (frontend/) to nginx on the VPS. No JAR rebuild, no backend restart.
+#   Browser -> http://<host>/satvision/        (nginx serves /var/www/satvision)
+#           -> http://<host>/satvision/api/... (nginx proxies to the backend on 127.0.0.1:8081)
+# Runs automatically on pushes to main that touch frontend/, or manually.
+# Secrets: VPS_HOST, VPS_USER, VPS_SSH_KEY (same as the backend workflows).
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'frontend/**'
+      - 'deploy/nginx/**'
+  workflow_dispatch:
+
+concurrency:
+  group: satvision-frontend-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Check the frontend bundle
+        run: |
+          set -e
+          for f in index.html app.js scene.js data.js config.js satvision-api.js mock-data.js; do
+            [ -f "frontend/$f" ] || { echo "❌ frontend/$f is missing"; exit 1; }
+          done
+          # Syntax-check every ES module
+          for f in frontend/*.js; do node --check "$f" || { echo "❌ syntax error in $f"; exit 1; }; done
+          mkdir -p upload
+          cp -r frontend upload/frontend
+          cp deploy/nginx/satvision.conf upload/satvision.conf
+          echo "$(git rev-parse --short HEAD) $(date -u +%FT%TZ)" > upload/frontend/version.txt
+          ls -la upload/frontend
+
+      - name: Upload frontend to staging folder
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          source: upload/*
+          target: /tmp/satvision_frontend_upload
+          strip_components: 1
+          rm: true
+
+      - name: Publish (atomic swap, keep previous for rollback) and check
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -euo pipefail
+            UP=/tmp/satvision_frontend_upload
+            WEB=/var/www/satvision
+
+            # nginx snippet: update it when it changed, test, reload. Restore the old one if the test fails.
+            if ! sudo cmp -s "$UP/satvision.conf" /etc/nginx/snippets/satvision.conf; then
+              sudo cp -f /etc/nginx/snippets/satvision.conf /etc/nginx/snippets/satvision.conf.prev 2>/dev/null || true
+              sudo cp "$UP/satvision.conf" /etc/nginx/snippets/satvision.conf
+              if sudo nginx -t; then
+                sudo systemctl reload nginx && echo "✅ nginx config updated"
+              else
+                echo "❌ nginx config test failed; restoring the previous snippet"
+                sudo cp -f /etc/nginx/snippets/satvision.conf.prev /etc/nginx/snippets/satvision.conf || true
+                exit 1
+              fi
+            fi
+            if ! sudo grep -rqs 'snippets/satvision.conf' /etc/nginx/sites-enabled/; then
+              echo "⚠️ nginx does not include snippets/satvision.conf yet."
+              echo "   Add 'include snippets/satvision.conf;' inside the server { } block of /etc/nginx/sites-enabled/default, then: nginx -t && systemctl reload nginx"
+            fi
+
+            # Swap in the new files
+            sudo rm -rf "$WEB.new" "$WEB.prev"
+            sudo cp -r "$UP/frontend" "$WEB.new"
+            sudo chmod -R a+rX "$WEB.new"
+            [ -d "$WEB" ] && sudo mv "$WEB" "$WEB.prev"
+            sudo mv "$WEB.new" "$WEB"
+            rm -rf "$UP"
+            echo "✅ Frontend published: $(cat $WEB/version.txt)"
+
+            # Smoke test through nginx
+            curl -fs http://localhost/satvision/ | grep -qi '<canvas' && echo "✅ page served by nginx" || { echo "❌ page not served"; exit 1; }
+            if curl -fs http://localhost/satvision/actuator/health | grep -q '"status":"UP"'; then
+              echo "✅ backend reachable through nginx"
+            else
+              echo "⚠️ backend not reachable through nginx; the page will show MOCK DATA until it is up"
+            fi

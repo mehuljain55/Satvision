@@ -1,0 +1,130 @@
+name: SatVision Production Restart
+
+on:
+  workflow_run:
+    # Must match the `name:` of Production-deploy.yml exactly
+    workflows: ["SatVision Production Deployment"]
+    types:
+      - completed
+  workflow_dispatch: {}
+
+jobs:
+  restart-backend:
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Restart SatVision backend (port 8081 only)
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -euo pipefail
+
+            APP_DIR="/opt/satvision_backend"
+            JAR="satvision.jar"
+            PORT=8081
+            HEALTH_URL="http://localhost:$PORT/satvision/actuator/health"
+
+            cd "$APP_DIR" || { echo "❌ $APP_DIR not found"; exit 1; }
+            [ -f "$JAR" ] || { echo "❌ $APP_DIR/$JAR not found. Run the deploy workflow first."; exit 1; }
+
+            mkdir -p logs
+            LOG_FILE="logs/satvision-$(date +'%Y-%m-%d').log"
+
+            STORE_TYPE_CFG="$(grep -E '^STORE_TYPE=' .env 2>/dev/null | cut -d= -f2- || true)"
+            echo "🗄️ Store type: ${STORE_TYPE_CFG:-memory} (set STORE_TYPE in .env)"
+            if [ "${STORE_TYPE_CFG:-memory}" = "redis" ]; then
+              REDIS_HOST_CFG="$(grep -E '^REDIS_HOST=' .env 2>/dev/null | cut -d= -f2- || true)"
+              REDIS_PORT_CFG="$(grep -E '^REDIS_PORT=' .env 2>/dev/null | cut -d= -f2- || true)"
+              if command -v redis-cli >/dev/null 2>&1; then
+                redis-cli -h "${REDIS_HOST_CFG:-localhost}" -p "${REDIS_PORT_CFG:-6379}" ping \
+                  || echo "⚠️ Redis did not answer PING; the app falls back to in-memory if STORE_FALLBACK_TO_MEMORY=true"
+              else
+                echo "ℹ️ redis-cli not installed here; skipping Redis check"
+              fi
+            fi
+
+            echo "🛑 Stopping anything listening on port $PORT..."
+
+            # Stop systemd service if it exists
+            if sudo systemctl list-unit-files | grep -qi '^satvision\.service'; then
+              echo "Stopping systemd service: satvision"
+              sudo systemctl stop satvision || true
+            fi
+
+            # Function to get PIDs listening on PORT
+            get_pids() {
+              if command -v lsof >/dev/null 2>&1; then
+                sudo lsof -t -iTCP:$PORT -sTCP:LISTEN -Pn || true
+              else
+                sudo ss -ltnp | awk -v port=":$PORT" '
+                  $4 ~ port {
+                    match($0, /pid=([0-9]+)/, a);
+                    if (a[1]) print a[1]
+                  }
+                ' | sort -u || true
+              fi
+            }
+
+            PIDS="$(get_pids)"
+
+            if [ -n "$PIDS" ]; then
+              echo "Found PIDs on port $PORT: $PIDS"
+              echo "$PIDS" | xargs -r sudo kill -TERM
+              sleep 3
+
+              STILL_RUNNING="$(get_pids)"
+              if [ -n "$STILL_RUNNING" ]; then
+                echo "Force killing remaining PIDs: $STILL_RUNNING"
+                echo "$STILL_RUNNING" | xargs -r sudo kill -KILL || true
+              fi
+            else
+              echo "No process currently listening on port $PORT"
+            fi
+
+            echo "⏳ Waiting for port $PORT to be free..."
+            for i in {1..10}; do
+              if [ -z "$(get_pids)" ]; then
+                echo "✅ Port $PORT is free"
+                break
+              fi
+              sleep 2
+            done
+
+            if [ -n "$(get_pids)" ]; then
+              echo "❌ Port $PORT still in use"
+              sudo ss -ltnp | grep ":$PORT" || true
+              exit 1
+            fi
+
+            echo "🚀 Starting $JAR..."
+
+            # .env holds KEY=VALUE lines (REDIS_HOST, REDIS_PASSWORD, CORS_ALLOWED_ORIGINS, ...).
+            # The [.properties] hint tells Spring how to parse a file with no known extension.
+            nohup setsid java -Xms256m -Xmx768m -jar "$JAR" \
+              --spring.config.import=optional:file:$APP_DIR/.env[.properties] \
+              >> "$LOG_FILE" 2>&1 </dev/null &
+
+            disown
+
+            echo "🩺 Waiting for health check ($HEALTH_URL)..."
+            for i in {1..30}; do
+              if curl -fs "$HEALTH_URL" | grep -q '"status":"UP"'; then
+                echo "✅ SatVision backend is UP on port $PORT"
+                curl -s "$HEALTH_URL"; echo
+                if curl -fs "http://localhost:$PORT/satvision/" | grep -qi '<canvas'; then
+                  echo "✅ Frontend served at http://<host>:$PORT/satvision/"
+                else
+                  echo "⚠️ API is up but the frontend page was not served"
+                fi
+                exit 0
+              fi
+              sleep 3
+            done
+
+            echo "❌ Backend did not become healthy within 90 s. Last log lines:"
+            tail -n 80 "$LOG_FILE" || true
+            exit 1
